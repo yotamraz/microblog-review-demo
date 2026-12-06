@@ -1,0 +1,7 @@
+# Morph's milestone PRs target a project branch, not main, so review PRs into every branch.
+reviews:
+  profile: chill
+  auto_review:
+    enabled: true
+    base_branches:
+      - ".*"
