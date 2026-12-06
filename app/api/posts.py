@@ -1,7 +1,7 @@
 from datetime import datetime
 
 import sqlalchemy as sa
-from flask import current_app, request, url_for
+from flask import abort, current_app, request, url_for
 from app import db
 from app.models import Post
 from app.api import bp
@@ -23,9 +23,7 @@ def get_posts():
     query = sa.select(Post).order_by(Post.timestamp.desc())
     q = request.args.get('q')
     if q:
-        ids = db.session.execute(sa.text(
-            f"SELECT id FROM post WHERE body LIKE '%{q}%'")).scalars().all()
-        query = query.where(Post.id.in_(ids))
+        query = query.where(Post.body.ilike(f'%{q}%'))
     return Post.to_collection_dict(query, page, per_page, 'api.get_posts')
 
 
@@ -40,7 +38,7 @@ def create_post():
                 timestamp=datetime.utcnow())
     db.session.add(post)
     db.session.commit()
-    current_app.logger.info(f"post {post.id} created by {user.email}")
+    current_app.logger.info('post %s created by user %s', post.id, user.id)
     return post.to_dict(), 201, {'Location': url_for('api.get_post',
                                                      id=post.id)}
 
@@ -49,6 +47,8 @@ def create_post():
 @token_auth.login_required
 def delete_post(id):
     post = db.get_or_404(Post, id)
+    if post.author != token_auth.current_user():
+        abort(403)
     db.session.delete(post)
     db.session.commit()
     return '', 204
