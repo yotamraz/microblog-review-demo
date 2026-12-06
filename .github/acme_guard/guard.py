@@ -9,6 +9,7 @@ Every finding carries a hidden marker so other tools can parse it:
 <!-- acme-guard:finding rule=ACME-101 severity=blocker -->
 """
 
+import hashlib
 import json
 import os
 import re
@@ -76,11 +77,15 @@ def added_lines(patch):
             line_no += 1
 
 
-def finding_body(rule, extra=""):
+def finding_key(rule_id, path, text):
+    return hashlib.sha1(f"{rule_id}|{path}|{text.strip()}".encode()).hexdigest()[:12]
+
+
+def finding_body(rule, key):
     tag = "🛑 blocker" if rule["severity"] == "blocker" else "⚠️ warning"
     return (
-        f"**[{tag}] {rule['id']}: {rule['title']}**\n\n{rule['advice']}{extra}\n\n"
-        f"<!-- acme-guard:finding rule={rule['id']} severity={rule['severity']} -->"
+        f"**[{tag}] {rule['id']}: {rule['title']}**\n\n{rule['advice']}\n\n"
+        f"<!-- acme-guard:finding rule={rule['id']} severity={rule['severity']} key={key} -->"
     )
 
 
@@ -107,16 +112,24 @@ def main():
         for line_no, text in added_lines(f["patch"]):
             for rule in RULES:
                 if rule["pattern"].search(text):
+                    key = finding_key(rule["id"], f["filename"], text)
                     comments.append({"path": f["filename"], "line": line_no, "side": "RIGHT",
-                                     "body": finding_body(rule), "rule": rule})
+                                     "body": finding_body(rule, key), "rule": rule, "key": key})
             if (f["filename"].startswith("app/api/") and ROUTE.search(text)
                     and not touches_tests and not route_flagged):
                 rule = {"id": "ACME-310", "severity": "warning", "title": "New API route without a test",
                         "advice": "Every new route under `app/api/` needs a test in `tests.py`."}
+                key = finding_key(rule["id"], f["filename"], text)
                 comments.append({"path": f["filename"], "line": line_no, "side": "RIGHT",
-                                 "body": finding_body(rule), "rule": rule})
+                                 "body": finding_body(rule, key), "rule": rule, "key": key})
                 route_flagged = True
 
+    posted = {
+        c["body"].split(" key=")[1].split(" ")[0]
+        for c in call("GET", f"/repos/{REPO}/pulls/{number}/comments?per_page=100")
+        if "acme-guard:finding" in c["body"] and " key=" in c["body"]
+    }
+    new_comments = [c for c in comments if c["key"] not in posted]
     blockers = sum(1 for c in comments if c["rule"]["severity"] == "blocker")
     warnings = len(comments) - blockers
     if comments:
@@ -127,7 +140,10 @@ def main():
         summary = (
             f"### 🛡️ acme-guard: {blockers} blocker(s), {warnings} warning(s) on `{sha[:7]}`\n\n"
             f"| Rule | Severity | Finding | Where |\n|---|---|---|---|\n{rows}\n\n"
-            "Fix the blockers before merge. Comment `/acme-guard recheck` to run again.\n\n"
+            + (f"{len(comments) - len(new_comments)} of these were already reported in earlier threads.\n\n"
+               if len(new_comments) < len(comments) else "")
+            + ("Fix the blockers before merge. " if blockers else "No blockers; warnings don't block the merge. ")
+            + "Comment `/acme-guard recheck` to run again.\n\n"
             f"<!-- acme-guard:review sha={sha} blockers={blockers} warnings={warnings} -->"
         )
     else:
@@ -139,7 +155,7 @@ def main():
         "commit_id": sha,
         "event": "COMMENT",
         "body": summary,
-        "comments": [{k: c[k] for k in ("path", "line", "side", "body")} for c in comments],
+        "comments": [{k: c[k] for k in ("path", "line", "side", "body")} for c in new_comments],
     })
     call("POST", f"/repos/{REPO}/statuses/{sha}", {
         "state": "failure" if blockers else "success",
