@@ -5,17 +5,21 @@ This is NOT CodeRabbit. It posts comments in CodeRabbit's GitHub comment format
 `cr-comment` markers, a `CodeRabbit` check run titled "Finished") so a demo PR
 looks like one CodeRabbit reviewed. Every comment says it is simulated.
 
-Behaviour, like a CodeRabbit install with incremental reviews off:
+Behaviour:
 - reviews when the PR opens;
-- does not review new pushes by itself;
-- reviews again on an `@coderabbitai review` comment, marks findings that are gone
-  "✅ Addressed in commit <sha>", and posts only findings it has not posted before.
+- reviews each new push by itself only when the PR's base branch has
+  `auto_incremental_review: true` in `.coderabbit.yaml` (CodeRabbit's default);
+  otherwise it waits for an `@coderabbitai review` comment;
+- on a re-review, marks findings that are gone "✅ Addressed in commit <sha>" and
+  posts only findings it has not posted before;
+- answers a person's reply in one of its threads, as CodeRabbit does.
 """
 
 import hashlib
 import json
 import os
 import sys
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -64,6 +68,13 @@ def find_issues(lines):
     found = []
     for i, text in enumerate(lines):
         nxt = lines[i + 1] if i + 1 < len(lines) else ""
+        if text.strip() == "q = request.args.get('q')":
+            found.append({
+                "key": "rename-q", "line": i + 1, "severity": "Trivial", "category": "Maintainability", "effort": "Quick win",
+                "title": "Use a descriptive name for the search parameter.",
+                "body": "`q` is terse. Consider `search` or `query`, here and in the query string, so the API reads clearly.",
+                "prompt": f"Review comment at @{TARGET} at line {i + 1}:\nRename the `q` query parameter and variable to `search`.",
+            })
         if "sa.text(" in text and ('f"SELECT' in nxt or "f'SELECT" in nxt):
             found.append({
                 "key": "sqli", "line": i + 2, "severity": "Critical", "category": "Security", "effort": "Quick win",
@@ -140,11 +151,45 @@ def walkthrough(sha):
     )
 
 
+def incremental_reviews_on(pr):
+    try:
+        config = file_at(pr["base"]["sha"], ".coderabbit.yaml")
+    except urllib.error.HTTPError:
+        return False
+    return any(line.strip() == "auto_incremental_review: true" for line in config)
+
+
+def reply_in_thread(event):
+    """Answer a person's reply in one of our threads, like CodeRabbit's chat."""
+    comment = event["comment"]
+    number = event["pull_request"]["number"]
+    parent = call("GET", f"/repos/{REPO}/pulls/comments/{comment['in_reply_to_id']}")
+    if "cr-sim-key:" not in parent["body"]:
+        return 0
+    text = comment["body"].lower()
+    if "fixed in" in text:
+        answer = "Thanks for the fix! I'll check it when I review the new commit."
+    elif "not changing" in text or "keeping" in text:
+        answer = "Understood, that makes sense. I won't raise this again."
+    else:
+        answer = "Thanks for the update."
+    call("POST", f"/repos/{REPO}/pulls/{number}/comments/{comment['in_reply_to_id']}/replies", {
+        "body": f"{answer}\n\n{SIM_NOTE}\n\n<!-- This is an auto-generated reply by CodeRabbit -->",
+    })
+    print("coderabbit-sim: replied in thread")
+    return 0
+
+
 def main():
     event_name = os.environ["GITHUB_EVENT_NAME"]
     event = json.load(open(os.environ["GITHUB_EVENT_PATH"]))
+    if event_name == "pull_request_review_comment":
+        return reply_in_thread(event)
     if event_name == "pull_request":
         number = event["pull_request"]["number"]
+        if event["action"] == "synchronize" and not incremental_reviews_on(event["pull_request"]):
+            print("coderabbit-sim: incremental reviews are off; waiting for @coderabbitai review")
+            return 0
     else:
         number = event["issue"]["number"]
         call("POST", f"/repos/{REPO}/issues/comments/{event['comment']['id']}/reactions", {"content": "eyes"})
@@ -161,7 +206,7 @@ def main():
         "output": {"title": "Review in progress", "summary": "Simulated CodeRabbit review in progress."},
     })
 
-    if event_name == "pull_request":
+    if event_name == "pull_request" and event["action"] != "synchronize":
         call("POST", f"/repos/{REPO}/issues/{number}/comments", {"body": walkthrough(sha)})
 
     findings = find_issues(file_at(sha, TARGET))
@@ -180,7 +225,13 @@ def main():
             })
             addressed.append(key)
     new = [f for f in findings if f["key"] not in posted]
-    still_open = [f for f in findings if f["key"] in posted]
+    # A finding someone declined in its thread counts as acknowledged, as CodeRabbit learns from the chat.
+    all_comments = call("GET", f"/repos/{REPO}/pulls/{number}/comments?per_page=100")
+    declined = {
+        c["in_reply_to_id"] for c in all_comments
+        if c.get("in_reply_to_id") and ("not changing" in c["body"].lower() or "keeping" in c["body"].lower())
+    }
+    still_open = [f for f in findings if f["key"] in posted and posted[f["key"]]["id"] not in declined]
 
     if new:
         groups = {}
