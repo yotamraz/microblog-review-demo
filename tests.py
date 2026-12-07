@@ -102,5 +102,49 @@ class UserModelCase(unittest.TestCase):
         self.assertEqual(f4, [p4])
 
 
+class PostAPICase(unittest.TestCase):
+    def setUp(self):
+        self.app = create_app(TestConfig)
+        self.app_context = self.app.app_context()
+        self.app_context.push()
+        db.create_all()
+        self.client = self.app.test_client()
+        self.alice = User(username='alice', email='alice@example.com')
+        self.bob = User(username='bob', email='bob@example.com')
+        db.session.add_all([self.alice, self.bob])
+        db.session.commit()
+
+    def tearDown(self):
+        db.session.remove()
+        db.drop_all()
+        self.app_context.pop()
+
+    def auth(self, user):
+        token = user.get_token()
+        db.session.commit()
+        return {'Authorization': f'Bearer {token}'}
+
+    def test_create_and_search(self):
+        rv = self.client.post('/api/posts', json={'body': 'hello world'},
+                              headers=self.auth(self.alice))
+        self.assertEqual(rv.status_code, 201)
+        rv = self.client.get("/api/posts?q=' OR 1=1 --",
+                             headers=self.auth(self.alice))
+        self.assertEqual(rv.json['_meta']['total_items'], 0)
+        rv = self.client.get('/api/posts?q=hello', headers=self.auth(self.alice))
+        self.assertEqual(rv.json['_meta']['total_items'], 1)
+
+    def test_only_author_can_delete(self):
+        rv = self.client.post('/api/posts', json={'body': 'mine'},
+                              headers=self.auth(self.alice))
+        post_id = rv.json['id']
+        rv = self.client.delete(f'/api/posts/{post_id}',
+                                headers=self.auth(self.bob))
+        self.assertEqual(rv.status_code, 403)
+        rv = self.client.delete(f'/api/posts/{post_id}',
+                                headers=self.auth(self.alice))
+        self.assertEqual(rv.status_code, 204)
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)
